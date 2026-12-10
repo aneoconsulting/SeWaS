@@ -58,7 +58,7 @@ echo "[run_check] oracle:    $ORACLE_BIN --P 1 --Q 1 --R 1"
   --P 1 --Q 1 --R 1 --nthreads 1 \
   --dfile="$DFILE" \
   --dump-velocity="$ORACLE_DIR" \
-  > "$WORKDIR/oracle.log" 2>&1
+  > "$WORKDIR/oracle.log" 2>&1 || { echo "[run_check] oracle run failed:"; tail -n 40 "$WORKDIR/oracle.log"; exit 1; }
 
 CANDIDATE_EXTRA=()
 if [[ -n "$KERNEL_VARIANT" ]]; then
@@ -75,7 +75,7 @@ $CANDIDATE_LAUNCH "$CANDIDATE_BIN" \
   --dfile="$DFILE" \
   --dump-velocity="$CANDIDATE_DIR" \
   ${CANDIDATE_EXTRA[@]+"${CANDIDATE_EXTRA[@]}"} \
-  > "$WORKDIR/candidate.log" 2>&1
+  > "$WORKDIR/candidate.log" 2>&1 || { echo "[run_check] candidate run failed:"; tail -n 40 "$WORKDIR/candidate.log"; exit 1; }
 
 "${PYTHON:-python3}" "$SCRIPT_DIR/compare_to_oracle.py" \
   --oracle-dir "$ORACLE_DIR" \

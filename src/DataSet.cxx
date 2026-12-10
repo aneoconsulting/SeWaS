@@ -152,18 +152,29 @@ DataSet::initialize(const int ii, const int jj, const int kk)
   /* computeStressFused() reads lambda(XX) and mu(XX) for all three diagonal stresses. That is
      only valid while lambda(sc) and mu(sc) hold the same values for every diagonal sc, as the
      loop above writes them. Check it once per tile so a future change to that loop (e.g.
-     component-specific averaging) fails loudly instead of silently diverging. */
+     component-specific averaging) fails loudly instead of silently diverging. Only the cells
+     written above are compared: halo cells are never initialized (resize() leaves them as the
+     allocator returned them), and the fused kernels do not read lambda/mu there. */
   if (pm_.fuseFields()) {
+    const auto& lambdaXX = lambda_(SWS::XX)(lii, ljj, lkk);
+    const auto& muXX = mu_(SWS::XX)(lii, ljj, lkk);
     for (auto sc : { SWS::YY, SWS::ZZ }) {
-      if ((lambda_(sc)(lii, ljj, lkk).data() != lambda_(SWS::XX)(lii, ljj, lkk).data()).any() ||
-          (mu_(sc)(lii, ljj, lkk).data() != mu_(SWS::XX)(lii, ljj, lkk).data()).any()) {
-        LOG(SWS::LOG_CRITICAL,
-            "--fuse-fields assumes identical Lamé parameters for the diagonal stress components, "
-            "but they differ on tile ({}, {}, {}). Exiting...",
-            ii,
-            jj,
-            kk);
-        exit(-1);
+      const auto& lambdaSC = lambda_(sc)(lii, ljj, lkk);
+      const auto& muSC = mu_(sc)(lii, ljj, lkk);
+      for (int k = _rho.kStart(); k < _rho.kEnd(); k++) {
+        for (int i = _rho.iStart(); i < _rho.iEnd(); i++) {
+          for (int j = _rho.jStart(); j < _rho.jEnd(); j++) {
+            if (lambdaSC(i, j, k) != lambdaXX(i, j, k) || muSC(i, j, k) != muXX(i, j, k)) {
+              LOG(SWS::LOG_CRITICAL,
+                  "--fuse-fields assumes identical Lamé parameters for the diagonal stress components, "
+                  "but they differ on tile ({}, {}, {}). Exiting...",
+                  ii,
+                  jj,
+                  kk);
+              exit(-1);
+            }
+          }
+        }
       }
     }
   }
