@@ -70,6 +70,9 @@ public:
 
   inline bool fuseFields() const { return getOption<bool>("fuse-fields"); }
 
+  inline bool haloAggregationFields() const { return getOption<bool>("halo-aggregation-fields"); }
+  inline int haloPatchSize() const { return getOption<int>("halo-patch-size"); }
+
   inline const auto& tmax() const { return tmax_; }
   inline const auto& dt() const { return dt_; }
 
@@ -161,7 +164,15 @@ private:
       po::value<bool>()->default_value(false)->implicit_value(true),
       "Update all velocity (resp. stress) components of a tile in a single sweep, sharing the "
       "diagonal-stress derivatives, instead of one sweep per component. Requires a "
-      "USE_BLOCKWISE_FDO build without SEWAS_WITH_PARSEC; rejected otherwise.");
+      "USE_BLOCKWISE_FDO build without SEWAS_WITH_PARSEC; rejected otherwise.")(
+      "halo-aggregation-fields",
+      po::value<bool>()->default_value(false)->implicit_value(true),
+      "Send all velocity (resp. stress) components of a cross-rank halo face in one message "
+      "instead of one message per component (on|off). StarPU engine only; numerically neutral.")(
+      "halo-patch-size",
+      po::value<int>()->default_value(1),
+      "Number K of tiles whose cross-rank halo faces share one message (K=1: one message per "
+      "tile face). StarPU engine only; numerically neutral.");
 
     try {
 
@@ -194,6 +205,10 @@ private:
         exit(-1);
       }
 #endif
+      if (getOption<int>("halo-patch-size") < 1) {
+        std::cerr << "--halo-patch-size must be >= 1. Exiting...\n";
+        exit(-1);
+      }
     } catch (const po::error& e) {
       std::cerr << e.what() << "\n";
       return -1;

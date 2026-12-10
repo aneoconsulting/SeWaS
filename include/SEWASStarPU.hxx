@@ -34,11 +34,18 @@
  * starpu_mpi_isend_detached/irecv_detached API, which -- unlike PaRSEC and
  * StarPU's own starpu_mpi_task_insert API -- does not exhibit a cross-rank
  * deadlock under this access pattern. Same-rank neighbor tiles are handled
- * with a plain memcpy, exactly like SEWASSequential::sendreceive(). */
+ * with a plain memcpy, exactly like SEWASSequential::sendreceive(), or written
+ * directly by the raw kernels. Cross-rank faces can be aggregated over fields
+ * and over patches of tiles (see aggregateFields_ / patchSize_). */
 class SEWASStarPU
 {
 public:
-  static SEWASStarPU* getInstance(const int nt = 1, const int nxx = 1, const int nyy = 1, const int nzz = 1);
+  static SEWASStarPU* getInstance(const int nt = 1,
+                                  const int nxx = 1,
+                                  const int nyy = 1,
+                                  const int nzz = 1,
+                                  const bool aggregateFields = false,
+                                  const int patchSize = 1);
   static void releaseInstance();
 
   static void init(SEWASParameterManager& pm);
@@ -53,18 +60,36 @@ private:
     RECEIVE
   };
 
-  SEWASStarPU(const int nt, const int nxx, const int nyy, const int nzz);
+  SEWASStarPU(const int nt,
+              const int nxx,
+              const int nyy,
+              const int nzz,
+              const bool aggregateFields,
+              const int patchSize);
   ~SEWASStarPU();
 
-  void buildVelocityArenas();
-  void buildStressArenas();
-  void destroyVelocityArenas();
-  void destroyStressArenas();
+  /* One cross-rank halo message: a contiguous range of a patch's send (resp. receive)
+   * allocation, exchanged with a single isend/irecv pair. (ii, jj, kk) is the global
+   * coordinate of the patch's first tile and comp the first component it carries; both
+   * only feed the MPI tag. */
+  struct HaloMessage
+  {
+    int nrank;
+    int ii, jj, kk;
+    SWS::Locations l;
+    int comp;
+    starpu_data_handle_t send;
+    starpu_data_handle_t recv;
+    size_t count;
+  };
 
-  void exchangeVelocityHalo(const SWS::Directions d, const int ts);
-  void exchangeStressHalo(const SWS::StressFieldComponents sc, const int ts);
+  template<typename H>
+  void buildArenas(H (&halo)[2], const int ncomp, std::vector<HaloMessage>& messages);
+  void destroyArenas();
 
-  size_t haloHandleIndex(const int lii, const int ljj, const int lkk, const SWS::Locations l) const noexcept;
+  void exchangeHalo(const bool isStress, const std::vector<HaloMessage>& messages, const int ts) const;
+  template<typename H>
+  void copySameRankHalo(H (&halo)[2], const int ncomp) const;
 
   starpu_mpi_tag_t makeTag(const bool isStress,
                            const int comp,
@@ -122,12 +147,18 @@ private:
   SWS::VelocityHalo vHTarget_;
   bool inKernelExchange_ = false;
 
-  /* StarPU handles wrapping the buffers above, flattened per (component,
-   * local tile, location); only used for cross-rank transfers -- same-rank
-   * neighbors are handled with a plain memcpy and never touch these. */
-  std::vector<starpu_data_handle_t> vSendHandles_[SWS::DIM];
-  std::vector<starpu_data_handle_t> vRecvHandles_[SWS::DIM];
-  std::vector<starpu_data_handle_t> sSendHandles_[SWS::NB_STRESS_FIELD_COMPONENTS];
-  std::vector<starpu_data_handle_t> sRecvHandles_[SWS::NB_STRESS_FIELD_COMPONENTS];
+  /* Halo aggregation (Phase 2, --halo-aggregation-fields / --halo-patch-size). The halo
+   * pointer tables above are views into larger allocations: the faces of K consecutive local
+   * tiles that face the same neighbor rank share one send and one receive allocation, laid
+   * out component-major (component c of the t-th tile of the patch at offset
+   * (c * K + t) * hsize). A message then carries either one component of the patch, or the
+   * whole patch when fields are aggregated. Faces with no cross-rank neighbor get their own
+   * (tile, face) allocation and no message. Packing changes nothing numerically. */
+  bool aggregateFields_ = false;
+  int patchSize_ = 1;
+
+  std::vector<SWS::RealType*> allocations_;
+  std::vector<HaloMessage> vMessages_;
+  std::vector<HaloMessage> sMessages_;
 };
 #endif
