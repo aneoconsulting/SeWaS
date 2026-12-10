@@ -118,10 +118,15 @@ if (SEWAS_HAVE_NUMPY)
         ENVIRONMENT "${_fused_check_env};CANDIDATE_P=1;CANDIDATE_Q=1;CANDIDATE_R=1")
 
     if (SEWAS_DISTRIBUTED)
+        # 4 ranks x 2 threads can exceed the cores of a CI runner (4 vCPUs on GitHub's hosted
+        # ones): let Open MPI oversubscribe (v4 and v5 spellings; other MPIs ignore them).
+        set(_oversubscribe_env
+            "OMPI_MCA_rmaps_base_oversubscribe=1"
+            "PRTE_MCA_rmaps_default_mapping_policy=:oversubscribe")
         add_test(NAME FusedMatchesUnfusedSplitXY
                  COMMAND bash ${CMAKE_SOURCE_DIR}/validation/run_check.sh)
         set_tests_properties(FusedMatchesUnfusedSplitXY PROPERTIES
-            ENVIRONMENT "${_fused_check_env};CANDIDATE_LAUNCH=${MPIEXEC_EXECUTABLE} -n 4;CANDIDATE_P=2;CANDIDATE_Q=2;CANDIDATE_R=1")
+            ENVIRONMENT "${_fused_check_env};CANDIDATE_LAUNCH=${MPIEXEC_EXECUTABLE} -n 4;CANDIDATE_P=2;CANDIDATE_Q=2;CANDIDATE_R=1;${_oversubscribe_env}")
     endif()
 else()
     message(WARNING "python3 with numpy not found: skipping the fused-vs-unfused comparison tests")
