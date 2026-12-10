@@ -8,8 +8,17 @@ on:
 
 jobs:
   build:
-    name: build (linux)
-    runs-on: ubuntu-latest
+    # x64 keeps the "build (linux)" name: it is a required status check on main.
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: build (linux)
+            runner: ubuntu-latest
+          - name: build (linux-arm64)
+            runner: ubuntu-26.04-arm
 
     steps:
     - uses: actions/checkout@v4
