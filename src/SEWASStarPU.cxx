@@ -57,10 +57,15 @@ clampPriority(const int priority) noexcept
 SEWASStarPU* SEWASStarPU::pInstance_ = nullptr;
 
 SEWASStarPU*
-SEWASStarPU::getInstance(const int nt, const int nxx, const int nyy, const int nzz)
+SEWASStarPU::getInstance(const int nt,
+                         const int nxx,
+                         const int nyy,
+                         const int nzz,
+                         const bool aggregateFields,
+                         const int patchSize)
 {
   if (nullptr == pInstance_) {
-    pInstance_ = new SEWASStarPU(nt, nxx, nyy, nzz);
+    pInstance_ = new SEWASStarPU(nt, nxx, nyy, nzz, aggregateFields, patchSize);
   }
   return pInstance_;
 }
@@ -101,12 +106,6 @@ SEWASStarPU::finalize()
 {
   starpu_mpi_shutdown();
   starpu_shutdown();
-}
-
-size_t
-SEWASStarPU::haloHandleIndex(const int lii, const int ljj, const int lkk, const SWS::Locations l) const noexcept
-{
-  return (((size_t)lii * lnyy_ + ljj) * lnzz_ + lkk) * SWS::NB_LOCATIONS + l;
 }
 
 starpu_mpi_tag_t
@@ -225,216 +224,172 @@ SEWASStarPU::opposite(const SWS::Locations l) noexcept
   }
 }
 
+template<typename H>
 void
-SEWASStarPU::buildVelocityArenas()
+SEWASStarPU::buildArenas(H (&halo)[2], const int ncomp, std::vector<HaloMessage>& messages)
 {
   auto* pHaloManager = HaloManager::getInstance();
+  const bool isStress = (ncomp == SWS::NB_STRESS_FIELD_COMPONENTS);
 
-  for (auto d : { SWS::X, SWS::Y, SWS::Z }) {
+  for (int c = 0; c < ncomp; c++) {
     for (auto u : { SEND, RECEIVE }) {
-      vH_[u](d).resize(lnxx_, lnyy_, lnzz_);
+      halo[u](c).resize(lnxx_, lnyy_, lnzz_);
     }
+  }
 
-    vSendHandles_[d].assign((size_t)lnxx_ * lnyy_ * lnzz_ * SWS::NB_LOCATIONS, nullptr);
-    vRecvHandles_[d].assign((size_t)lnxx_ * lnyy_ * lnzz_ * SWS::NB_LOCATIONS, nullptr);
+  auto allocate = [this](const size_t n) {
+    auto* p = new SWS::RealType[n](); // zero-initialized: boundary faces are never written
+    allocations_.push_back(p);
+    return p;
+  };
 
-    for (int lii = 0; lii < lnxx_; lii++) {
-      for (int ljj = 0; ljj < lnyy_; ljj++) {
-        for (int lkk = 0; lkk < lnzz_; lkk++) {
-          for (auto l : { SWS::LEFT, SWS::RIGHT, SWS::BACKWARD, SWS::FORWARD, SWS::BOTTOM, SWS::TOP }) {
-            const auto hsize = pHaloManager->getHaloSize(l, lii, ljj, lkk);
+  auto registerVector = [](SWS::RealType* p, const size_t n) {
+    starpu_data_handle_t h;
+    starpu_vector_data_register(&h, STARPU_MAIN_RAM, (uintptr_t)p, n, sizeof(SWS::RealType));
+    return h;
+  };
 
-            auto* sendBuf = new SWS::RealType[hsize];
-            memset(sendBuf, 0, hsize * sizeof(SWS::RealType));
-            vH_[SEND](d)(lii, ljj, lkk)(l) = sendBuf;
+  for (auto l : { SWS::LEFT, SWS::RIGHT, SWS::BACKWARD, SWS::FORWARD, SWS::BOTTOM, SWS::TOP }) {
+    /* Local tiles whose l-face borders another rank, in (ii, jj, kk) loop order. The rank
+     * on the other side lists its own opposite faces in the same in-face order, so the t-th
+     * tile here and there are neighbors and both sides cut identical patches. With the block
+     * distribution all of them face one neighbor rank. */
+    struct FaceTile
+    {
+      int ii, jj, kk, nrank;
+    };
+    std::vector<FaceTile> crossRank;
 
-            auto* recvBuf = new SWS::RealType[hsize];
-            memset(recvBuf, 0, hsize * sizeof(SWS::RealType));
-            vH_[RECEIVE](d)(lii, ljj, lkk)(l) = recvBuf;
+    for (int ii = 0; ii < nxx_; ii++) {
+      for (int jj = 0; jj < nyy_; jj++) {
+        for (int kk = 0; kk < nzz_; kk++) {
+          if (Mesh3DPartitioning::rank_of(ii, jj, kk) != rank_)
+            continue;
 
-            const auto idx = haloHandleIndex(lii, ljj, lkk, l);
-            starpu_vector_data_register(
-              &vSendHandles_[d][idx], STARPU_MAIN_RAM, (uintptr_t)sendBuf, hsize, sizeof(SWS::RealType));
-            starpu_vector_data_register(
-              &vRecvHandles_[d][idx], STARPU_MAIN_RAM, (uintptr_t)recvBuf, hsize, sizeof(SWS::RealType));
+          const int lii = ii % lnxx_, ljj = jj % lnyy_, lkk = kk % lnzz_;
+          const auto hsize = pHaloManager->getHaloSize(l, lii, ljj, lkk);
+
+          int nii, njj, nkk;
+          const bool hasNeighbor = neighborCoords(ii, jj, kk, l, nii, njj, nkk);
+          const int nrank = hasNeighbor ? Mesh3DPartitioning::rank_of(nii, njj, nkk) : rank_;
+          if (nrank != rank_) {
+            crossRank.push_back({ ii, jj, kk, nrank });
+            continue;
+          }
+
+          for (auto u : { SEND, RECEIVE }) {
+            auto* base = allocate(ncomp * hsize);
+            for (int c = 0; c < ncomp; c++) {
+              halo[u](c)(lii, ljj, lkk)(l) = base + c * hsize;
+            }
           }
         }
       }
     }
+
+    for (size_t first = 0; first < crossRank.size(); first += patchSize_) {
+      const size_t K = (std::min)((size_t)patchSize_, crossRank.size() - first);
+      const auto& t0 = crossRank[first];
+      // Tiles are uniform, so every tile of the patch has the same face size.
+      const auto hsize = pHaloManager->getHaloSize(l, t0.ii % lnxx_, t0.jj % lnyy_, t0.kk % lnzz_);
+
+      SWS::RealType* base[2];
+      for (auto u : { SEND, RECEIVE }) {
+        base[u] = allocate(ncomp * K * hsize);
+        for (size_t t = 0; t < K; t++) {
+          const auto& ft = crossRank[first + t];
+          for (int c = 0; c < ncomp; c++) {
+            halo[u](c)(ft.ii % lnxx_, ft.jj % lnyy_, ft.kk % lnzz_)(l) = base[u] + (c * K + t) * hsize;
+          }
+        }
+      }
+
+      const int nmsg = aggregateFields_ ? 1 : ncomp;
+      const size_t count = (ncomp / nmsg) * K * hsize;
+      for (int m = 0; m < nmsg; m++) {
+        HaloMessage msg;
+        msg.nrank = t0.nrank;
+        msg.ii = t0.ii;
+        msg.jj = t0.jj;
+        msg.kk = t0.kk;
+        msg.l = l;
+        msg.comp = m;
+        msg.count = count;
+        msg.send = registerVector(base[SEND] + m * count, count);
+        msg.recv = registerVector(base[RECEIVE] + m * count, count);
+        messages.push_back(msg);
+      }
+    }
   }
+
+  size_t bytes = 0;
+  for (const auto& m : messages)
+    bytes += m.count * sizeof(SWS::RealType);
+  LOG(SWS::LOG_INFO,
+      "{} halo: {} cross-rank messages per exchange, {} bytes each on average (fields: {}, K: {})",
+      isStress ? "Stress" : "Velocity",
+      messages.size(),
+      messages.empty() ? 0 : bytes / messages.size(),
+      aggregateFields_,
+      patchSize_);
 }
 
 void
-SEWASStarPU::buildStressArenas()
+SEWASStarPU::destroyArenas()
+{
+  for (auto* messages : { &vMessages_, &sMessages_ }) {
+    for (auto& m : *messages) {
+      starpu_data_unregister(m.send);
+      starpu_data_unregister(m.recv);
+    }
+    messages->clear();
+  }
+
+  for (auto* p : allocations_)
+    delete[] p;
+  allocations_.clear();
+}
+
+void
+SEWASStarPU::exchangeHalo(const bool isStress, const std::vector<HaloMessage>& messages, const int ts) const
+{
+  for (const auto& m : messages) {
+    int nii, njj, nkk;
+    neighborCoords(m.ii, m.jj, m.kk, m.l, nii, njj, nkk);
+
+    const auto outTag = makeTag(isStress, m.comp, ts, m.ii, m.jj, m.kk, m.l);
+    starpu_mpi_isend_detached(m.send, m.nrank, outTag, MPI_COMM_WORLD, nullptr, nullptr);
+
+    const auto inTag = makeTag(isStress, m.comp, ts, nii, njj, nkk, opposite(m.l));
+    starpu_mpi_irecv_detached(m.recv, m.nrank, inTag, MPI_COMM_WORLD, nullptr, nullptr);
+  }
+}
+
+template<typename H>
+void
+SEWASStarPU::copySameRankHalo(H (&halo)[2], const int ncomp) const
 {
   auto* pHaloManager = HaloManager::getInstance();
-
-  for (auto sc : { SWS::XX, SWS::YY, SWS::ZZ, SWS::XY, SWS::XZ, SWS::YZ }) {
-    for (auto u : { SEND, RECEIVE }) {
-      sigmaH_[u](sc).resize(lnxx_, lnyy_, lnzz_);
-    }
-
-    sSendHandles_[sc].assign((size_t)lnxx_ * lnyy_ * lnzz_ * SWS::NB_LOCATIONS, nullptr);
-    sRecvHandles_[sc].assign((size_t)lnxx_ * lnyy_ * lnzz_ * SWS::NB_LOCATIONS, nullptr);
-
-    for (int lii = 0; lii < lnxx_; lii++) {
-      for (int ljj = 0; ljj < lnyy_; ljj++) {
-        for (int lkk = 0; lkk < lnzz_; lkk++) {
-          for (auto l : { SWS::LEFT, SWS::RIGHT, SWS::BACKWARD, SWS::FORWARD, SWS::BOTTOM, SWS::TOP }) {
-            const auto hsize = pHaloManager->getHaloSize(l, lii, ljj, lkk);
-
-            auto* sendBuf = new SWS::RealType[hsize];
-            memset(sendBuf, 0, hsize * sizeof(SWS::RealType));
-            sigmaH_[SEND](sc)(lii, ljj, lkk)(l) = sendBuf;
-
-            auto* recvBuf = new SWS::RealType[hsize];
-            memset(recvBuf, 0, hsize * sizeof(SWS::RealType));
-            sigmaH_[RECEIVE](sc)(lii, ljj, lkk)(l) = recvBuf;
-
-            const auto idx = haloHandleIndex(lii, ljj, lkk, l);
-            starpu_vector_data_register(
-              &sSendHandles_[sc][idx], STARPU_MAIN_RAM, (uintptr_t)sendBuf, hsize, sizeof(SWS::RealType));
-            starpu_vector_data_register(
-              &sRecvHandles_[sc][idx], STARPU_MAIN_RAM, (uintptr_t)recvBuf, hsize, sizeof(SWS::RealType));
-          }
-        }
-      }
-    }
-  }
-}
-
-void
-SEWASStarPU::destroyVelocityArenas()
-{
-  for (auto d : { SWS::X, SWS::Y, SWS::Z }) {
-    for (int lii = 0; lii < lnxx_; lii++) {
-      for (int ljj = 0; ljj < lnyy_; ljj++) {
-        for (int lkk = 0; lkk < lnzz_; lkk++) {
-          for (auto l : { SWS::LEFT, SWS::RIGHT, SWS::BACKWARD, SWS::FORWARD, SWS::BOTTOM, SWS::TOP }) {
-            const auto idx = haloHandleIndex(lii, ljj, lkk, l);
-
-            starpu_data_unregister(vSendHandles_[d][idx]);
-            starpu_data_unregister(vRecvHandles_[d][idx]);
-
-            delete[] vH_[SEND](d)(lii, ljj, lkk)(l);
-            delete[] vH_[RECEIVE](d)(lii, ljj, lkk)(l);
-          }
-        }
-      }
-    }
-  }
-}
-
-void
-SEWASStarPU::destroyStressArenas()
-{
-  for (auto sc : { SWS::XX, SWS::YY, SWS::ZZ, SWS::XY, SWS::XZ, SWS::YZ }) {
-    for (int lii = 0; lii < lnxx_; lii++) {
-      for (int ljj = 0; ljj < lnyy_; ljj++) {
-        for (int lkk = 0; lkk < lnzz_; lkk++) {
-          for (auto l : { SWS::LEFT, SWS::RIGHT, SWS::BACKWARD, SWS::FORWARD, SWS::BOTTOM, SWS::TOP }) {
-            const auto idx = haloHandleIndex(lii, ljj, lkk, l);
-
-            starpu_data_unregister(sSendHandles_[sc][idx]);
-            starpu_data_unregister(sRecvHandles_[sc][idx]);
-
-            delete[] sigmaH_[SEND](sc)(lii, ljj, lkk)(l);
-            delete[] sigmaH_[RECEIVE](sc)(lii, ljj, lkk)(l);
-          }
-        }
-      }
-    }
-  }
-}
-
-void
-SEWASStarPU::exchangeVelocityHalo(const SWS::Directions d, const int ts)
-{
-  auto* pHaloManager = HaloManager::getInstance();
-  auto& vH_S = vH_[SEND];
-  auto& vH_R = vH_[RECEIVE];
 
   for (int ii = 0; ii < nxx_; ii++) {
     for (int jj = 0; jj < nyy_; jj++) {
       for (int kk = 0; kk < nzz_; kk++) {
         if (Mesh3DPartitioning::rank_of(ii, jj, kk) != rank_) continue;
 
-        const int lii = ii % lnxx_;
-        const int ljj = jj % lnyy_;
-        const int lkk = kk % lnzz_;
+        const int lii = ii % lnxx_, ljj = jj % lnyy_, lkk = kk % lnzz_;
 
         for (auto l : { SWS::LEFT, SWS::RIGHT, SWS::BACKWARD, SWS::FORWARD, SWS::BOTTOM, SWS::TOP }) {
           int nii, njj, nkk;
-          if (!neighborCoords(ii, jj, kk, l, nii, njj, nkk)) {
+          if (!neighborCoords(ii, jj, kk, l, nii, njj, nkk) ||
+              Mesh3DPartitioning::rank_of(nii, njj, nkk) != rank_)
             continue;
-          }
 
-          const int nrank = Mesh3DPartitioning::rank_of(nii, njj, nkk);
           const auto hsize = pHaloManager->getHaloSize(l, lii, ljj, lkk);
-          const auto lOpp = opposite(l);
-
-          if (nrank == rank_) {
-            if (inKernelExchange_) {
-              continue; // already written into the neighbor's RECEIVE slot by the kernel
-            }
-            const int nlii = nii % lnxx_, nljj = njj % lnyy_, nlkk = nkk % lnzz_;
-            memcpy(vH_R(d)(nlii, nljj, nlkk)(lOpp), vH_S(d)(lii, ljj, lkk)(l), hsize * sizeof(SWS::RealType));
-          } else {
-            const auto idx = haloHandleIndex(lii, ljj, lkk, l);
-
-            const auto outTag = makeTag(false, d, ts, ii, jj, kk, l);
-            starpu_mpi_isend_detached(vSendHandles_[d][idx], nrank, outTag, MPI_COMM_WORLD, nullptr, nullptr);
-
-            const auto inTag = makeTag(false, d, ts, nii, njj, nkk, lOpp);
-            starpu_mpi_irecv_detached(vRecvHandles_[d][idx], nrank, inTag, MPI_COMM_WORLD, nullptr, nullptr);
-          }
-        }
-      }
-    }
-  }
-}
-
-void
-SEWASStarPU::exchangeStressHalo(const SWS::StressFieldComponents sc, const int ts)
-{
-  auto* pHaloManager = HaloManager::getInstance();
-  auto& sigmaH_S = sigmaH_[SEND];
-  auto& sigmaH_R = sigmaH_[RECEIVE];
-
-  for (int ii = 0; ii < nxx_; ii++) {
-    for (int jj = 0; jj < nyy_; jj++) {
-      for (int kk = 0; kk < nzz_; kk++) {
-        if (Mesh3DPartitioning::rank_of(ii, jj, kk) != rank_) continue;
-
-        const int lii = ii % lnxx_;
-        const int ljj = jj % lnyy_;
-        const int lkk = kk % lnzz_;
-
-        for (auto l : { SWS::LEFT, SWS::RIGHT, SWS::BACKWARD, SWS::FORWARD, SWS::BOTTOM, SWS::TOP }) {
-          int nii, njj, nkk;
-          if (!neighborCoords(ii, jj, kk, l, nii, njj, nkk)) {
-            continue;
-          }
-
-          const int nrank = Mesh3DPartitioning::rank_of(nii, njj, nkk);
-          const auto hsize = pHaloManager->getHaloSize(l, lii, ljj, lkk);
-          const auto lOpp = opposite(l);
-
-          if (nrank == rank_) {
-            if (inKernelExchange_) {
-              continue; // already written into the neighbor's RECEIVE slot by the kernel
-            }
-            const int nlii = nii % lnxx_, nljj = njj % lnyy_, nlkk = nkk % lnzz_;
-            memcpy(
-              sigmaH_R(sc)(nlii, nljj, nlkk)(lOpp), sigmaH_S(sc)(lii, ljj, lkk)(l), hsize * sizeof(SWS::RealType));
-          } else {
-            const auto idx = haloHandleIndex(lii, ljj, lkk, l);
-
-            const auto outTag = makeTag(true, sc, ts, ii, jj, kk, l);
-            starpu_mpi_isend_detached(sSendHandles_[sc][idx], nrank, outTag, MPI_COMM_WORLD, nullptr, nullptr);
-
-            const auto inTag = makeTag(true, sc, ts, nii, njj, nkk, lOpp);
-            starpu_mpi_irecv_detached(sRecvHandles_[sc][idx], nrank, inTag, MPI_COMM_WORLD, nullptr, nullptr);
+          const int nlii = nii % lnxx_, nljj = njj % lnyy_, nlkk = nkk % lnzz_;
+          for (int c = 0; c < ncomp; c++) {
+            memcpy(halo[RECEIVE](c)(nlii, nljj, nlkk)(opposite(l)),
+                   halo[SEND](c)(lii, ljj, lkk)(l),
+                   hsize * sizeof(SWS::RealType));
           }
         }
       }
@@ -573,9 +528,10 @@ SEWASStarPU::run()
     });
     starpu_task_wait_for_all();
 
-    for (auto d : { SWS::X, SWS::Y, SWS::Z }) {
-      exchangeVelocityHalo(d, ts);
+    if (!inKernelExchange_) {
+      copySameRankHalo(vH_, SWS::DIM);
     }
+    exchangeHalo(false, vMessages_, ts);
     starpu_mpi_wait_for_all(MPI_COMM_WORLD);
 
     forEachLocalTile([&](int ii, int jj, int kk, int lii, int ljj, int lkk) {
@@ -599,9 +555,10 @@ SEWASStarPU::run()
     });
     starpu_task_wait_for_all();
 
-    for (auto sc : { SWS::XX, SWS::YY, SWS::ZZ, SWS::XY, SWS::XZ, SWS::YZ }) {
-      exchangeStressHalo(sc, ts);
+    if (!inKernelExchange_) {
+      copySameRankHalo(sigmaH_, SWS::NB_STRESS_FIELD_COMPONENTS);
     }
+    exchangeHalo(true, sMessages_, ts);
     starpu_mpi_wait_for_all(MPI_COMM_WORLD);
 
     LOG(SWS::LOG_TRACE, "[stop] Processing time-step {}", ts);
@@ -610,11 +567,18 @@ SEWASStarPU::run()
   return status;
 }
 
-SEWASStarPU::SEWASStarPU(const int nt, const int nxx, const int nyy, const int nzz)
+SEWASStarPU::SEWASStarPU(const int nt,
+                         const int nxx,
+                         const int nyy,
+                         const int nzz,
+                         const bool aggregateFields,
+                         const int patchSize)
   : nt_(nt)
   , nxx_(nxx)
   , nyy_(nyy)
   , nzz_(nzz)
+  , aggregateFields_(aggregateFields)
+  , patchSize_((std::max)(1, patchSize))
 {
   world_ = ExecutionContext::world();
   rank_ = ExecutionContext::rank();
@@ -629,14 +593,13 @@ SEWASStarPU::SEWASStarPU(const int nt, const int nxx, const int nyy, const int n
    * and as a hook for future, finer-grained pipelining. */
   pMesh->getTaskPriorityManager()->evaluate();
 
-  buildVelocityArenas();
-  buildStressArenas();
+  buildArenas(vH_, SWS::DIM, vMessages_);
+  buildArenas(sigmaH_, SWS::NB_STRESS_FIELD_COMPONENTS, sMessages_);
 }
 
 SEWASStarPU::~SEWASStarPU()
 {
-  destroyVelocityArenas();
-  destroyStressArenas();
+  destroyArenas();
 }
 
 #endif // SEWAS_WITH_STARPU

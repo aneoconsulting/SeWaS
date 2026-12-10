@@ -93,7 +93,8 @@ LinearSeismicWaveModel::propagate() noexcept
 #elif defined(SEWAS_WITH_STARPU)
   LOG(SWS::LOG_INFO, "Starting the StarPU-based runner");
 
-  SEWASStarPU* sewasStarPU = SEWASStarPU::getInstance(nt_, pm_.nxx(), pm_.nyy(), pm_.nzz());
+  SEWASStarPU* sewasStarPU = SEWASStarPU::getInstance(
+    nt_, pm_.nxx(), pm_.nyy(), pm_.nzz(), pm_.haloAggregationFields(), pm_.haloPatchSize());
   LOG(SWS::LOG_INFO, "StarPU-based runner started");
 
   LOG(SWS::LOG_INFO, "Starting execution of the core seismic simulation");
