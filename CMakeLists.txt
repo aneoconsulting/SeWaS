@@ -109,10 +109,12 @@ endif(NOT CMAKE_BUILD_TYPE)
 if("${CMAKE_BUILD_TYPE}" STREQUAL "Release" OR "${CMAKE_BUILD_TYPE}" STREQUAL "RelWithDebInfo")
 	if ("${CMAKE_CXX_COMPILER_ID}" STREQUAL "Clang")
 	elseif ("${CMAKE_CXX_COMPILER_ID}" STREQUAL "GNU")
-        add_compile_options(-march=native -mtune=native)
+        # -march=native targets the build machine, which is meaningless when cross-compiling
+        # (e.g. x86_64 host -> aarch64 Raspberry Pi 5): override with SEWAS_ARCH_FLAGS,
+        # e.g. -DSEWAS_ARCH_FLAGS="-mcpu=cortex-a76".
+        set(SEWAS_ARCH_FLAGS "-march=native;-mtune=native" CACHE STRING "Target CPU tuning flags (default: -march=native -mtune=native)")
+        add_compile_options(${SEWAS_ARCH_FLAGS})
 		add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-funroll-loops>)
-		add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-march=native>)
-		add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-mtune=native>)
 	elseif ("${CMAKE_CXX_COMPILER_ID}" STREQUAL "Intel")
 	elseif ("${CMAKE_CXX_COMPILER_ID}" STREQUAL "MSVC")
 	endif()
@@ -120,7 +122,7 @@ if("${CMAKE_BUILD_TYPE}" STREQUAL "Release" OR "${CMAKE_BUILD_TYPE}" STREQUAL "R
 	# add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-DEIGEN_ENABLE_AVX512>)
 endif()
 
-if ("${CMAKE_CXX_COMPILER_ID}" STREQUAL "GNU" AND ${HOST_ARCH} MATCHES "(x64)")
+if ("${CMAKE_CXX_COMPILER_ID}" STREQUAL "GNU" AND "${HOST_ARCH}" MATCHES "(x64)")
     add_compile_options(-mcx16)
     add_compile_options(-m64)
 endif()
