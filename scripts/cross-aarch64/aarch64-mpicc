@@ -1,0 +1,27 @@
+#!/bin/sh
+# Minimal Open MPI-compatible wrapper around the aarch64 cross compiler.
+# Answers the -showme:* queries used by CMake's FindMPI and StarPU's configure.
+MPI_INC=/usr/lib/aarch64-linux-gnu/openmpi/include
+MPI_LIBDIR=/usr/lib/aarch64-linux-gnu/openmpi/lib
+CFLAGS="-I$MPI_INC -pthread"
+
+case "$(basename "$0")" in
+    *mpicxx|*mpic++) CC=aarch64-linux-gnu-g++; LIBS="mpi_cxx mpi" ;;   # Ubuntu keeps the C++ bindings in libmpi_cxx
+    *)               CC=aarch64-linux-gnu-gcc; LIBS="mpi" ;;
+esac
+LDFLAGS="-pthread -L$MPI_LIBDIR $(for l in $LIBS; do printf -- '-l%s ' "$l"; done)"
+
+case "$1" in
+    -showme:compile|--showme:compile) echo "$CFLAGS"; exit 0 ;;
+    -showme:link|--showme:link)       echo "$LDFLAGS"; exit 0 ;;
+    -showme:incdirs|--showme:incdirs) echo "$MPI_INC"; exit 0 ;;
+    -showme:libdirs|--showme:libdirs) echo "$MPI_LIBDIR"; exit 0 ;;
+    -showme:libs|--showme:libs)       echo "$LIBS"; exit 0 ;;
+    -showme:version|--showme:version) echo "aarch64 cross wrapper: Open MPI 4.1.6"; exit 0 ;;
+    -showme|--showme)                 echo "$CC $CFLAGS $LDFLAGS"; exit 0 ;;
+esac
+
+for a in "$@"; do
+    case "$a" in -c|-E|-S|-M|-MM) exec $CC $CFLAGS "$@" ;; esac
+done
+exec $CC $CFLAGS "$@" $LDFLAGS

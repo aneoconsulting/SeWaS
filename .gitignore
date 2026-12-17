@@ -34,3 +34,8 @@ doc/*
 *.bin
 /bench/baseline.csv
 /bench/traces
+/build-aarch64
+/bench/scaling
+/build-aarch64-fxt
+/bench/campaign
+/bench/*_run_*.out

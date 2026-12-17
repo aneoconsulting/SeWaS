@@ -1,0 +1,42 @@
+# Cross-compilation environment: x86_64 Ubuntu 24.04 host -> aarch64 Ubuntu 24.04 target
+# (Raspberry Pi 5 Slurm nodes). Same distro release as the nodes, so the glibc and the
+# Open MPI (4.1.6) we link against are ABI-identical to what runs there.
+FROM docker.io/library/ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Restrict the stock sources to amd64 and add the ports mirror for arm64 multiarch packages.
+RUN sed -i 's/^Types: deb$/Types: deb\nArchitectures: amd64/' /etc/apt/sources.list.d/ubuntu.sources \
+ && printf '%s\n' \
+      'Types: deb' \
+      'Architectures: arm64' \
+      'URIs: http://ports.ubuntu.com/ubuntu-ports' \
+      'Suites: noble noble-updates noble-security' \
+      'Components: main universe' \
+      'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' \
+      > /etc/apt/sources.list.d/ubuntu-ports-arm64.sources \
+ && dpkg --add-architecture arm64 \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends \
+      build-essential cmake git pkg-config wget ca-certificates file patchelf \
+      gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
+      libeigen3-dev \
+ && apt-get install -y --no-install-recommends \
+      libopenmpi3t64:arm64 \
+      libboost-program-options-dev:arm64 \
+      libspdlog-dev:arm64 \
+      libhwloc-dev:arm64 \
+ && test "$(file -bL /usr/bin/aarch64-linux-gnu-gcc | cut -d, -f2)" = " x86-64" \
+ # libopenmpi-dev:arm64 depends on an arm64 Fortran compiler, whose gcc would replace the
+ # cross compiler binaries: unpack its headers and libmpi.so link without its dependencies.
+ && cd /tmp && apt-get download libopenmpi-dev:arm64 \
+ && dpkg -x libopenmpi-dev_*_arm64.deb / && rm -f libopenmpi-dev_*_arm64.deb \
+ && rm -rf /var/lib/apt/lists/*
+
+# Open MPI-style compiler wrappers for the target (the arm64 mpicc shipped by
+# libopenmpi-dev:arm64 is an aarch64 binary and cannot run here).
+COPY aarch64-mpicc /usr/local/bin/aarch64-linux-gnu-mpicc
+RUN ln -s aarch64-linux-gnu-mpicc /usr/local/bin/aarch64-linux-gnu-mpicxx
+
+# FxT (SEWAS_FXT=1 tracing builds) needs gensub, absent from mawk.
+RUN apt-get update && apt-get install -y --no-install-recommends gawk && rm -rf /var/lib/apt/lists/*
